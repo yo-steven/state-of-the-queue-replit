@@ -58,6 +58,8 @@ import os
 import json
 import asyncio
 import re
+import html
+import requests
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -131,14 +133,25 @@ async def cross_ref_one_live(project_name, county="", state="", tow="", out=None
     from`/`async for` caller otherwise."""
     yield sse("step", label=f"Cross-referencing '{project_name}'" + (f" ({county}, {state})" if county or state else ""))
     hits = []
-    for checker in LIVE_DEMO_CHECKERS:
+
+    async def run_checker(checker):
         try:
-            result = await asyncio.to_thread(checker, project_name=project_name, county=county,
-                                               state=state, transmission_owner=tow)
+            return await asyncio.to_thread(checker, project_name=project_name, county=county,
+                                             state=state, transmission_owner=tow)
         except Exception as e:
-            result = {"source": checker.__name__.replace("check_", ""), "hit": False, "error": str(e)}
+            return {"source": checker.__name__.replace("check_", ""), "hit": False, "error": str(e)}
+
+    # Run all 8 checkers concurrently, not one at a time -- with up to 10
+    # candidates now cross-referenced per run (5 VA + 5 TX, up from 3),
+    # sequential checkers would multiply runtime past what this demo can
+    # tolerate. Each checker is independent I/O (a separate real API
+    # call), so real concurrency is safe here; events still stream to the
+    # UI as each one finishes, via as_completed, not all at once.
+    tasks = [asyncio.create_task(run_checker(c)) for c in LIVE_DEMO_CHECKERS]
+    for coro in asyncio.as_completed(tasks):
+        result = await coro
         hits.append(result)
-        yield sse("checker", source=result.get("source", checker.__name__), hit=bool(result.get("hit")),
+        yield sse("checker", source=result.get("source", "?"), hit=bool(result.get("hit")),
                    entity=result.get("entity_name"), note=(result.get("note") or result.get("error") or "")[:140])
 
     named_hits = [h for h in hits if h.get("entity_name")]
@@ -149,7 +162,50 @@ async def cross_ref_one_live(project_name, county="", state="", tow="", out=None
         # resolve, see cross_reference.py's _llm_entities_match) -- run
         # off the event loop like every other live call in this file.
         clusters = await asyncio.to_thread(cr._cluster_named_hits, named_hits)
-        clusters.sort(key=len, reverse=True)
+        # FIXED 2026-07-24 (real bug found live-testing "BKV Corporation"):
+        # this used to sort by cluster size ALONE, discarding the
+        # confidence-first ordering _cluster_named_hits already computed
+        # internally (cross_reference.py sorts by (has_high, len) -- a
+        # high-confidence cluster always outranks a bigger low-confidence
+        # one there). Re-sorting by size only could un-do that: a 4-member
+        # pile of scraped page titles (no high-confidence hit) would beat
+        # a 1-member SEC EDGAR/FERC hit that failed the cheap token match
+        # against those same titles. Confirmed live: this produced "Gulf
+        # South Pipeline Company, LLC" as BKV Corporation's displayed
+        # company_name instead of SEC EDGAR's real "BKV Corp" -- an
+        # unrelated FERC hit won the size tiebreak over the correct
+        # answer. Fixed by matching cross_reference.py's own priority:
+        # confidence first, size only as the secondary tiebreaker.
+        #
+        # FOUND WHILE RE-TESTING THE FIX ABOVE (live, on "Amazon Data
+        # Services, Inc." -- not assumed, caught by the regression
+        # spot-check): confidence-first alone isn't enough either. When
+        # TWO high-confidence SINGLETON clusters exist -- the correct one
+        # (SEC EDGAR's real match for the searched name) and an unrelated
+        # one (e.g. a FERC eLibrary full-text hit for some other case that
+        # merely mentions the search term -- same known risk already
+        # documented for sec_edgar/Verrus/KKR) -- both tie on (has_high,
+        # size), and Python's stable sort just keeps whichever happened to
+        # form first, which is arbitrary (checker completion order), not
+        # correctness. Confirmed live: this displayed "Maryland Office of
+        # People's Counsel" (a ferc_elibrary hit sharing zero real words
+        # with "Amazon") instead of "AMAZON COM INC" for that exact
+        # candidate. Fixed with a cheap, local, no-network tiebreak: how
+        # many real words (after the same stopword/suffix stripping
+        # _entities_match_cheap already uses) does this cluster's name
+        # share with the actual project_name being searched. This doesn't
+        # need a new LLM call -- it's the same normalization already used
+        # everywhere else in this matching pipeline, just pointed at the
+        # one string every cluster is trying to explain: the name that was
+        # actually searched.
+        proj_tokens = set(cr._normalize_entity(project_name).split()) - cr._ENTITY_STOPWORDS
+
+        def _relevance(cluster):
+            name_tokens = set(cr._normalize_entity(cluster[0]["entity_name"]).split()) - cr._ENTITY_STOPWORDS
+            return len(proj_tokens & name_tokens)
+
+        clusters.sort(key=lambda c: (any(h.get("entity_confidence") == "high" for h in c), _relevance(c), len(c)),
+                      reverse=True)
         top = clusters[0]
         top_has_high = any(h.get("entity_confidence") == "high" for h in top)
 
@@ -282,22 +338,49 @@ _PERSON_NAME_RE = re.compile(r"^[A-Z][a-zA-Z'\-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-zA-Z
 
 _NON_CORPORATE_MARKERS = (
     # Regulatory bodies / consumer-advocate offices -- real parties in
-    # this docket, but a state agency, county board, or consumer-advocate
-    # office is never itself a data-center applicant.
+    # these dockets, but a state agency, county board, or consumer-
+    # advocate office is never itself a data-center applicant.
     "virginia electric", "state corporation commission", "commission staff",
     "office of the attorney general", "division of public utility",
     "old dominion electric", "division of consumer counsel",
     "people's counsel", "public counsel", "consumer counsel",
-    "board of supervisors",
+    "board of supervisors", "council of governments",
+    # Texas PUCT-specific: OPUC (Office of Public Utility Counsel, TX's
+    # direct analog to "people's counsel") and "puc rules & projects"
+    # (the docket-initiating placeholder entry, not a real party) --
+    # confirmed real entries in PUCT Project No. 58481's actual filing
+    # list, not guessed.
+    "opuc", "puc rules",
     # Trade associations / advocacy coalitions -- represent an industry
-    # or a cause, not a single applicant company. Confirmed against this
-    # docket's own real filer list (see CLAUDE.md): "Data Center
-    # Coalition", "Virginia's Electric Cooperatives", "Piedmont
-    # Environmental Council", "Sierra Club" all appear as real parties
-    # here and are all this category, not corporate applicants.
+    # or a cause, not a single applicant company. Confirmed against real
+    # filer lists in both dockets (see CLAUDE.md): Virginia's "Data
+    # Center Coalition", "Virginia's Electric Cooperatives", "Piedmont
+    # Environmental Council", "Sierra Club"; Texas's "Texas Oil & Gas
+    # Association", "Texas Electric Cooperatives", plus known Texas
+    # energy-policy trade-association acronyms confirmed present in
+    # PUCT 58481's real filer list: TCPA (Texas Competitive Power
+    # Advocates), TPPA (Texas Public Power Association), TIEC (Texas
+    # Industrial Energy Consumers).
     "coalition", "association", "cooperative", "chamber of commerce",
     "sierra club", "natural resources defense council", "environmental council",
-    "alliance",
+    "alliance", "tcpa", "tppa", "tiec",
+    # Utilities / transmission owners -- real parties commenting on rules
+    # that would govern their own industry, not data-center applicants.
+    # Virginia's utility is excluded above by name; Texas's major real
+    # commenters in this specific docket are excluded here by name too
+    # rather than a broad "utility"-shaped heuristic, since a real
+    # applicant like "Rowan Digital Infrastructure" or "Wind Energy"
+    # style names shouldn't be caught by an overbroad keyword.
+    "oncor", "centerpoint energy", "nrg energy", "texas electric cooperatives",
+    "golden spread", "texas-new mexico power", "guadalupe valley electric",
+    "brazos electric power", "vistra corporate services", "electric transmission texas",
+    "cross texas transmission", "lcra transmission", "wind energy transmission texas",
+    # ERCOT itself -- the grid operator filing procedurally in its own
+    # large-load docket, not a data-center applicant. Found live: a bare
+    # "ERCOT" entry cheap-matched as a false "variant" of "ERCOT STEEL
+    # MILLS" (a real, different party) during the full-docket ranking
+    # sweep, since ERCOT's own name is a token-subset of that string.
+    "ercot",
 )
 
 
@@ -305,6 +388,18 @@ def _looks_like_person_name(name: str) -> bool:
     if _CORPORATE_SUFFIX_RE.search(name):
         return False
     return bool(_PERSON_NAME_RE.match(name.strip()))
+
+
+_SEGMENT_END_SUFFIX_RE = re.compile(
+    r"\b(inc|incorporated|llc|l\.l\.c|corp|corporation|ltd|limited|lp|llp|plc)\.?\s*$", re.I)
+# Deliberately narrower than _CORPORATE_SUFFIX_RE above -- excludes
+# "co"/"company"/"devco"/"holding"/"holdings", which show up as a
+# legitimate PART of one real company's own stylized name (e.g. "Clenera
+# DevCo", "Tract Holding Company I") rather than marking a standalone
+# legal entity boundary. Used only to check whether a NON-FINAL
+# comma-separated segment ends in an unambiguous legal-form word --the
+# real signal that a string contains more than one company, not just one
+# company's own ", Inc." / ", LLC" formatting.
 
 
 def _looks_malformed(name: str) -> bool:
@@ -316,7 +411,22 @@ def _looks_malformed(name: str) -> bool:
     apart, since the individual names inside it already appear as their
     own separate real filings elsewhere in the docket."""
     low = name.lower()
-    return "et al" in low or name.count(",") >= 3 or len(name) > 70
+    if "et al" in low or name.count(",") >= 3 or len(name) > 70:
+        return True
+    # A 2-3 party joint filing (e.g. "GOOGLE LLC, LANCIUM LLC,
+    # TOTALENERGIES RENEWABLES USA") doesn't hit the thresholds above,
+    # but is still several real companies smashed into one candidate
+    # string -- confirmed live via the full-docket ranking sweep, where
+    # this got counted as its own "company" instead of being excluded.
+    # Real signal: a comma segment BEFORE the last one that itself ends
+    # in a legal-form suffix means there's more than one legal entity
+    # here -- a single company's own name only ever carries its suffix
+    # in the FINAL segment (e.g. "Amazon Data Services, Inc.", "Tract
+    # Holding Company I, LLC").
+    segments = [s.strip() for s in name.split(",")]
+    if len(segments) >= 2 and any(_SEGMENT_END_SUFFIX_RE.search(seg) for seg in segments[:-1]):
+        return True
+    return False
 
 
 def _extract_va_candidates(docs_sorted, case_name):
@@ -349,6 +459,75 @@ def _extract_va_candidates(docs_sorted, case_name):
         if name not in seen:
             seen.append(name)
     return seen
+
+
+TX_PUCT_FILINGS_URL = "https://interchange.puc.texas.gov/Search/Filings?ControlNumber=58481"
+# PUCT Project No. 58481, "Large Load Interconnection Standards" -- Texas's
+# structural analog to Virginia's PUR-2026-00011: a rulemaking proceeding
+# where real large-load/data-center companies participate as commenting
+# parties, not a per-project application docket. Confirmed live (not
+# guessed) via a direct fetch: plain server-rendered HTML, no Steel/
+# browser session needed, same as Virginia's real backend once found.
+_TX_ROW_RE = re.compile(
+    r'itemNumber=(\d+)".*?</td>\s*<td>\s*(\d{1,2}/\d{1,2}/\d{4})\s*</td>\s*<td>\s*(.*?)\s*</td>\s*<td>\s*([A-Z]*)\s*</td>',
+    re.S)
+
+
+def _fetch_tx_filings():
+    """Real, live fetch + parse of PUCT 58481's actual filing list --
+    confirmed via direct testing that this page is plain HTML (a 200,
+    not the HTTP 402 this project's own history once saw against this
+    same host on a different path), so no Steel session is needed here.
+    Returns (rows, total_count) where rows is [{item, date, party}, ...]
+    sorted most-recent-first, and total_count is the REAL number of
+    filings found on the page -- not assumed, counted from the actual
+    parsed rows, same discipline as Virginia's 125."""
+    resp = requests.get(TX_PUCT_FILINGS_URL, timeout=30,
+                         headers={"User-Agent": "Mozilla/5.0 (research; state-of-the-queue project)"})
+    resp.raise_for_status()
+    matches = _TX_ROW_RE.findall(resp.text)
+    rows = [{"item": int(item), "date": date, "party": html.unescape(party).strip()}
+            for item, date, party, _ftype in matches]
+    rows.sort(key=lambda r: (r["date"][-4:], r["date"].split("/")[0].zfill(2), r["date"].split("/")[1].zfill(2), r["item"]),
+              reverse=True)
+    return rows, len(rows)
+
+
+def _extract_tx_candidates(rows):
+    """Same filtering logic as _extract_va_candidates (see its docstring
+    for the real categories excluded), applied to PUCT 58481's real party
+    names instead of Virginia's Document_Name captions. Returns the FULL
+    filtered, distinct list, most-recent-first -- callers slice the page
+    they want."""
+    seen = []
+    for r in rows:
+        name = r["party"]
+        if len(name) < 3:
+            continue
+        if any(m in name.lower() for m in _NON_CORPORATE_MARKERS):
+            continue
+        if _looks_like_person_name(name) or _looks_malformed(name):
+            continue
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
+def _filing_share(candidate_name, all_rows_or_docs, name_key):
+    """How many of the docket's REAL total filings are tied to this
+    resolved company -- counts raw entries whose name cheaply matches
+    the candidate (handles simple aliasing, e.g. minor punctuation/
+    suffix differences) against the docket's full real row list, not
+    just the sampled candidates. Labeled "filing share," never "MW
+    share" -- neither docket publishes individual MW figures per
+    applicant, confirmed directly for both (see CLAUDE.md)."""
+    count = 0
+    for row in all_rows_or_docs:
+        raw = row[name_key]
+        raw_name = raw.split(" - ", 1)[0].strip() if name_key == "Document_Name" else raw
+        if cr._entities_match_cheap(candidate_name, raw_name) or candidate_name == raw_name:
+            count += 1
+    return count
 
 
 async def run_pipeline():
@@ -395,29 +574,69 @@ async def run_pipeline():
     except Exception as e:
         yield sse("step_error", label=f"ERCOT fetch failed: {e}")
 
+    # --------------------------------------------------- Texas PUCT filings
+    # A second, distinct real Texas source: PUCT Project No. 58481 ("Large
+    # Load Interconnection Standards") plays the same structural role for
+    # Texas that Virginia's PUR-2026-00011 plays for Virginia -- a real
+    # rulemaking docket where actual large-load/data-center companies
+    # participate as commenting parties. Confirmed live before building
+    # this: real party names ARE present (Skybox Datacenters, Rowan
+    # Digital Infrastructure, Crusoe Energy Systems/Crusoe Technologies,
+    # CloudHQ, Cormint Data Systems, EdgeConneX among them), and the page
+    # is plain server-rendered HTML -- no Steel/browser session needed.
+    tx_rows, tx_total = [], 0
+    yield sse("step", label="Checking Texas PUCT filings live", detail="Project No. 58481")
+    try:
+        tx_rows, tx_total = await asyncio.to_thread(_fetch_tx_filings)
+        report["tx_puct"] = {"n_filings": tx_total,
+                              "most_recent": tx_rows[0]["party"] if tx_rows else None,
+                              "most_recent_date": tx_rows[0]["date"] if tx_rows else None}
+        yield sse("result", label=f"{tx_total} real filings on record for PUCT Project No. 58481",
+                   detail=f"most recent ({tx_rows[0]['date']}): {tx_rows[0]['party']}" if tx_rows else "")
+    except Exception as e:
+        yield sse("step_error", label=f"Texas PUCT check failed: {e}")
+
     # ---------------------------------------------- cross-reference, live
-    # Targets are real large-load filers pulled live from the VA docket
-    # checked above -- guaranteed data-center-relevant by what that
-    # docket is (Case No. PUR-2026-00011 is specifically about large-load
-    # connection queue standards). Only the first page runs automatically;
-    # GET /api/extend below cross-references further real names from the
-    # same docket on demand, so the demo isn't hard-capped at 3.
-    all_candidates = _extract_va_candidates(docs_sorted, case_name)
-    candidates = all_candidates[:MAX_CROSS_REF_CANDIDATES]
-    for name in candidates:
+    # Targets are real large-load filers pulled live from BOTH dockets
+    # checked above -- guaranteed data-center-relevant by what each
+    # docket specifically is (large-load connection queue standards, in
+    # both states). 5 from each, verified against the same unchanged
+    # 8-source engine, so 10 total per run. GET /api/extend below still
+    # covers further VA names on demand.
+    va_all = _extract_va_candidates(docs_sorted, case_name)
+    va_candidates = va_all[:5]
+    tx_all = _extract_tx_candidates(tx_rows)
+    tx_candidates = tx_all[:5]
+
+    for name in va_candidates:
         verdict_out = []
         async for event in cross_ref_one_live(name, out=verdict_out):
             yield event
         if verdict_out:
-            report["cross_ref"].append(verdict_out[0])
+            v = verdict_out[0]
+            v["source_state"] = "VA"
+            v["filing_count"] = _filing_share(name, docs_sorted, "Document_Name")
+            v["filing_total"] = len(docs_sorted)
+            report["cross_ref"].append(v)
 
-    if not candidates:
+    for name in tx_candidates:
+        verdict_out = []
+        async for event in cross_ref_one_live(name, out=verdict_out):
+            yield event
+        if verdict_out:
+            v = verdict_out[0]
+            v["source_state"] = "TX"
+            v["filing_count"] = _filing_share(name, tx_rows, "party")
+            v["filing_total"] = tx_total
+            report["cross_ref"].append(v)
+
+    if not va_candidates and not tx_candidates:
         yield sse("result", label="No real filer names available to cross-reference this run",
-                   detail="Virginia SCC check above didn't return usable filings live -- see the error, if any, just above.")
+                   detail="Neither docket check above returned usable filings live -- see the errors, if any, just above.")
 
     report["generated_at"] = date.today().isoformat()
-    report["candidates_shown"] = len(candidates)
-    report["candidates_total"] = len(all_candidates)
+    report["candidates_shown"] = len(va_candidates) + len(tx_candidates)
+    report["candidates_total"] = len(va_all) + len(tx_all)
     yield sse("report", data=report)
     yield sse("done")
 

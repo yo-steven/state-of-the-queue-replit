@@ -128,6 +128,8 @@
   .rpt-list li .rpt-list-row{ display:flex; justify-content:space-between; gap:10px; }
   .rpt-list li .rpt-list-reason{ font-size:11.5px; color:var(--ink-muted); margin-top:4px; }
   .rpt-list li:first-child{ border-top:none; padding-top:0; }
+  .rpt-list-group-header{ border-top:none !important; padding:16px 0 4px !important; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; color:var(--ink-muted); }
+  .rpt-list-group-header:first-child{ padding-top:0 !important; }
   .timestamp{ text-align:center; font-size:12px; color:var(--ink-muted); margin-top:32px; }
 
   /* ---- charts: one stacked bar per part-to-whole comparison, thin,
@@ -732,6 +734,14 @@ function renderReport(r){
       <div class="rpt-lbl">real filings on record, most recent ${r.va.most_recent_date || ''}</div>`;
     top.appendChild(c);
   }
+  if (r.tx_puct && r.tx_puct.n_filings){
+    const c = document.createElement('div');
+    c.className = 'rpt-card';
+    c.innerHTML = `<h3>Texas — PUCT Project 58481 (just fetched)</h3>
+      <div class="rpt-val num">${r.tx_puct.n_filings}</div>
+      <div class="rpt-lbl">real filings on record, most recent ${r.tx_puct.most_recent_date || ''}${r.tx_puct.most_recent ? ': ' + r.tx_puct.most_recent : ''}</div>`;
+    top.appendChild(c);
+  }
 
   if (!top.children.length){
     top.innerHTML = '<div class="rpt-card"><h3>No sources came back this run</h3>' +
@@ -749,17 +759,35 @@ function renderReport(r){
 
   const list = document.getElementById('rptCrossRef');
   list.innerHTML = '';
+  const STATE_LABEL = {VA: 'Virginia — SCC docket filers', TX: 'Texas — PUCT filers'};
+  const grouped = {};
   (r.cross_ref || []).forEach(v => {
-    const li = document.createElement('li');
-    const loc = [v.county, v.state].filter(Boolean).join(', ');
-    const label = v.badge_label || v.confidence;
-    li.innerHTML = `<div class="rpt-list-row"><span>${v.project_name || v.queue_id}${loc ? ` <span style="color:var(--ink-muted)">(${loc})</span>` : ''}</span>` +
-      `<span class="verdict-badge ${v.confidence}" style="margin:0;">${label}</span></div>` +
-      (v.reason ? `<div class="rpt-list-reason${v.has_disagreement ? ' has-disagreement' : ''}">${v.reason}</div>` : '');
-    list.appendChild(li);
+    const key = v.source_state || '';
+    (grouped[key] = grouped[key] || []).push(v);
+  });
+  const stateOrder = ['VA', 'TX'].filter(s => grouped[s]).concat(Object.keys(grouped).filter(s => s !== 'VA' && s !== 'TX'));
+  stateOrder.forEach(state => {
+    if (state){
+      const hdr = document.createElement('li');
+      hdr.className = 'rpt-list-group-header';
+      hdr.textContent = STATE_LABEL[state] || state;
+      list.appendChild(hdr);
+    }
+    grouped[state].forEach(v => {
+      const li = document.createElement('li');
+      const loc = [v.county, v.state].filter(Boolean).join(', ');
+      const label = v.badge_label || v.confidence;
+      const share = (v.filing_count != null && v.filing_total) ?
+        `<div class="rpt-list-reason">${v.filing_count} of ${v.filing_total} real filings tied to this name (filing share, not MW — neither docket publishes per-project MW).</div>` : '';
+      li.innerHTML = `<div class="rpt-list-row"><span>${v.project_name || v.queue_id}${loc ? ` <span style="color:var(--ink-muted)">(${loc})</span>` : ''}</span>` +
+        `<span class="verdict-badge ${v.confidence}" style="margin:0;">${label}</span></div>` +
+        (v.reason ? `<div class="rpt-list-reason${v.has_disagreement ? ' has-disagreement' : ''}">${v.reason}</div>` : '') +
+        share;
+      list.appendChild(li);
+    });
   });
   if (!(r.cross_ref || []).length){
-    list.innerHTML = '<li>No real filer names came back from the Virginia SCC check this run — see the trace above for the live error.</li>';
+    list.innerHTML = '<li>No real filer names came back from the Virginia/Texas checks this run — see the trace above for the live error.</li>';
   }
 
   // Conclusion: synthesized from this run's actual numbers, not fixed

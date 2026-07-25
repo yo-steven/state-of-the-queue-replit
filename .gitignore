@@ -3,3 +3,12 @@ venv/
 __pycache__/
 *.pyc
 .claude/
+
+# Regenerated batch-pipeline outputs/intermediates -- confirmed not read
+# by server.py (the live demo) at runtime, only by the offline CLI tools
+# that write them (llm_sector_matcher.py, cross_reference.py's own CLI
+# mode, pjm_pipeline.py). Re-run the relevant script to regenerate.
+dashboard_data.json
+cross_reference_results.json
+sector_matches.json
+sector_summary.json
